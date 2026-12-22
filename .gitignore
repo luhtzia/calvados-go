@@ -1,0 +1,6 @@
+CALVADOS/
+PEI_domains/runs/
+PEI_domains/dimer_scan.png
+__pycache__/
+*.pyc
+Pipfile.lock

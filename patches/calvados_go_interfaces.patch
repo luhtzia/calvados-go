@@ -1,0 +1,464 @@
+diff --git a/calvados/__init__.py b/calvados/__init__.py
+index 66abf8e..283c5b3 100644
+--- a/calvados/__init__.py
++++ b/calvados/__init__.py
+@@ -2,6 +2,7 @@ from . import analysis as analysis
+ from . import build as build
+ from . import cfg as cfg
+ from . import components as components
++from . import go_interfaces as go_interfaces
+ from . import interactions as interactions
+ from . import sequence as sequence
+ from . import sim as sim
+@@ -12,6 +13,7 @@ __all__ = [
+     "build",
+     "cfg",
+     "components",
++    "go_interfaces",
+     "interactions",
+     "sequence",
+     "sim",
+diff --git a/calvados/go_interfaces.py b/calvados/go_interfaces.py
+new file mode 100644
+index 0000000..dd3fd83
+--- /dev/null
++++ b/calvados/go_interfaces.py
+@@ -0,0 +1,248 @@
++"""Breakable intermolecular Go interactions for specific structural interfaces.
++
++The Go restraints in :mod:`calvados.interactions` are a ``CustomBondForce``:
++a fixed list of bead pairs inside one molecule. That holds a folded domain
++together but cannot describe "any copy of A binds any copy of B". This module
++adds the nonbonded form.
++
++Every residue that takes part in an interface gets an integer type per
++(component, residue). Two ``Discrete2DFunction`` tables hold the native
++distance and the well depth for every type pair, so each listed contact acts
++between all copies of the two components, with its own depth, while unlisted
++pairs contribute nothing. The force is restricted with interaction groups to
++the beads that take part.
++
++With ``between_chains_only`` the energy is multiplied by
++``1 - delta(c1 - c2)``, where ``c`` is a chain id per bead, so a contact never
++acts inside one chain. A component whose structure holds several protomers is
++split into chains of ``nres`` residues each.
++
++Interfaces are read from a YAML file::
++
++    well: gauss                 # gauss | 12-10
++    width: 0.30                 # nm, gauss only
++    cutoff: 2.0                 # nm
++    between_chains_only: true
++    interfaces:
++      - name: A_B
++        receptor: A             # component names
++        ligand: B
++        nres_receptor: null     # residues per protomer, null = whole molecule
++        nres_ligand: null
++        eps: 0.9                # kJ/mol per contact
++        contacts:               # 1-based residue numbers within one protomer
++          - [45, 112, 0.62]     # [i, j, s_nm]
++          - [48, 108, 0.70, 1.2]  # [i, j, s_nm, eps]
++"""
++from collections.abc import Mapping, Sequence
++from os import PathLike
++from typing import Any
++
++import numpy as np
++import openmm
++import yaml
++from openmm import unit
++
++InputPath = PathLike[str] | str
++
++WELLS = ('gauss', '12-10')
++
++
++def read_go_interfaces(fgo_interfaces: InputPath) -> dict[str, Any]:
++    """Read and check a Go interface YAML file."""
++    with open(fgo_interfaces, 'r') as stream:
++        spec = yaml.safe_load(stream)
++    return check_go_interfaces(spec)
++
++
++def check_go_interfaces(spec: Mapping[str, Any]) -> dict[str, Any]:
++    """Fill defaults and validate the interface definitions."""
++    out = {
++        'well': spec.get('well', 'gauss'),
++        'width': float(spec.get('width', 0.30)),
++        'cutoff': float(spec.get('cutoff', 2.0)),
++        'between_chains_only': bool(spec.get('between_chains_only', True)),
++        'interfaces': [],
++    }
++    if out['well'] not in WELLS:
++        raise ValueError(f"go: well must be one of {WELLS}, not {out['well']!r}")
++    interfaces = spec.get('interfaces') or []
++    if not interfaces:
++        raise ValueError('go: no interfaces defined')
++
++    seen: dict[tuple, tuple[float, float, str]] = {}
++    for k, itf in enumerate(interfaces):
++        name = itf.get('name', f'interface_{k}')
++        eps = float(itf['eps'])
++        contacts = []
++        for c in itf['contacts']:
++            if len(c) not in (3, 4):
++                raise ValueError(f'go: {name}: contact {c} must be [i, j, s] or [i, j, s, eps]')
++            i, j, s = int(c[0]), int(c[1]), float(c[2])
++            e = float(c[3]) if len(c) == 4 else eps
++            if i < 1 or j < 1:
++                raise ValueError(f'go: {name}: residue numbers are 1-based, got {c}')
++            if not 0 < s < out['cutoff']:
++                raise ValueError(f'go: {name}: distance {s} nm outside (0, cutoff)')
++            contacts.append((i, j, s, e))
++        rec, lig = itf['receptor'], itf['ligand']
++        for i, j, s, e in contacts:
++            # a pair and its mirror image share one table cell
++            key = min((rec, i, lig, j), (lig, j, rec, i))
++            if key in seen and seen[key][:2] != (s, e):
++                raise ValueError(
++                    f'go: {name}: contact {rec}:{i} - {lig}:{j} also defined in '
++                    f'{seen[key][2]} with different distance or eps')
++            seen[key] = (s, e, name)
++        out['interfaces'].append({
++            'name': name,
++            'receptor': rec,
++            'ligand': lig,
++            'nres_receptor': itf.get('nres_receptor'),
++            'nres_ligand': itf.get('nres_ligand'),
++            'eps': eps,
++            'contacts': contacts,
++        })
++    return out
++
++
++def protomer_lengths(spec: Mapping[str, Any]) -> dict[str, int | None]:
++    """Residues per protomer for each component named in the interfaces."""
++    lengths: dict[str, int | None] = {}
++    for itf in spec['interfaces']:
++        for side in ('receptor', 'ligand'):
++            comp, nres = itf[side], itf[f'nres_{side}']
++            if comp in lengths and lengths[comp] != nres:
++                raise ValueError(
++                    f'go: {comp} given two protomer lengths ({lengths[comp]} and {nres})')
++            lengths[comp] = nres
++    return lengths
++
++
++def bead_layout(components: Sequence[Any]) -> list[tuple[str, int, int]]:
++    """(component name, first bead, beads per molecule) for every molecule, in system order."""
++    layout, offset = [], 0
++    for comp in components:
++        for _ in range(comp.params.nmol):
++            layout.append((comp.name, offset, comp.nbeads))
++            offset += comp.nbeads
++    return layout
++
++
++def chain_ids(components: Sequence[Any], lengths: Mapping[str, int | None]) -> np.ndarray:
++    """Integer chain id per bead; every protomer of every copy gets its own id."""
++    out, cid = [], 0
++    for name, _, nbeads in bead_layout(components):
++        L = lengths.get(name) or nbeads
++        out.extend(cid + i // L for i in range(nbeads))
++        cid += -(-nbeads // L)
++    return np.array(out, dtype=int)
++
++
++def beads_by_residue(
++        components: Sequence[Any],
++        name: str,
++        resnums: Sequence[int],
++        nres: int | None,
++) -> dict[int, list[int]]:
++    """{residue number within a protomer: global bead indices over all copies}."""
++    out: dict[int, list[int]] = {int(r): [] for r in resnums}
++    found = False
++    for comp_name, offset, nbeads in bead_layout(components):
++        if comp_name != name:
++            continue
++        found = True
++        L = nres or nbeads
++        if nbeads % L:
++            raise ValueError(f'go: {name} has {nbeads} beads, not a multiple of nres = {L}')
++        for i in range(nbeads):
++            r = i % L + 1
++            if r in out:
++                out[r].append(offset + i)
++    if not found:
++        raise ValueError(f'go: component {name!r} is not in the system')
++    missing = [r for r, v in out.items() if not v]
++    if missing:
++        raise ValueError(f'go: {name} has no residue(s) {missing[:5]}')
++    return out
++
++
++def init_go_interfaces(
++        spec: Mapping[str, Any],
++        components: Sequence[Any],
++        exclusions: openmm.CustomNonbondedForce | None = None,
++) -> openmm.CustomNonbondedForce:
++    """Build one CustomNonbondedForce covering every interface in ``spec``.
++
++    ``exclusions`` is the Ashbaugh-Hatch force whose exclusions (bonded and
++    restrained pairs) are copied, so both forces skip the same pairs.
++    """
++    types: dict[tuple[str, int], int] = {}
++    for itf in spec['interfaces']:
++        for i, j, _, _ in itf['contacts']:
++            for key in ((itf['receptor'], i), (itf['ligand'], j)):
++                if key not in types:
++                    types[key] = len(types) + 1      # 0 = not involved
++    T = len(types) + 1
++    epstab = np.zeros((T, T))
++    stab = np.zeros((T, T))
++    for itf in spec['interfaces']:
++        for i, j, s, e in itf['contacts']:
++            a, b = types[(itf['receptor'], i)], types[(itf['ligand'], j)]
++            epstab[a, b] = epstab[b, a] = e
++            stab[a, b] = stab[b, a] = s
++
++    if spec['well'] == '12-10':
++        expr = 'e*(5*(s/r)^12-6*(s/r)^10)'
++    else:
++        expr = f"-e*exp(-(r-s)^2/(2*{spec['width']}^2))"
++    if spec['between_chains_only']:
++        expr = f'(1-delta(c1-c2))*{expr}'
++    expr += '; e=epstab(t1,t2); s=stab(t1,t2)'
++
++    force = openmm.CustomNonbondedForce(expr)
++    force.addPerParticleParameter('t')
++    force.addPerParticleParameter('c')
++    force.addTabulatedFunction('epstab', openmm.Discrete2DFunction(T, T, epstab.flatten(order='F')))
++    force.addTabulatedFunction('stab', openmm.Discrete2DFunction(T, T, stab.flatten(order='F')))
++
++    nparticles = sum(n for _, _, n in bead_layout(components))
++    tvec = np.zeros(nparticles, dtype=int)
++    groups = []
++    for itf in spec['interfaces']:
++        rmap = beads_by_residue(components, itf['receptor'],
++                                sorted({c[0] for c in itf['contacts']}), itf['nres_receptor'])
++        lmap = beads_by_residue(components, itf['ligand'],
++                                sorted({c[1] for c in itf['contacts']}), itf['nres_ligand'])
++        for r, idxs in rmap.items():
++            tvec[idxs] = types[(itf['receptor'], r)]
++        for r, idxs in lmap.items():
++            tvec[idxs] = types[(itf['ligand'], r)]
++        groups.append(({k for v in rmap.values() for k in v},
++                       {k for v in lmap.values() for k in v}))
++
++    cvec = chain_ids(components, protomer_lengths(spec))
++    for t, c in zip(tvec, cvec):
++        force.addParticle([int(t), float(c)])
++    for A, B in groups:
++        force.addInteractionGroup(A, B)
++    if exclusions is not None:
++        for k in range(exclusions.getNumExclusions()):
++            force.addExclusion(*exclusions.getExclusionParticles(k))
++
++    force.setNonbondedMethod(openmm.CustomNonbondedForce.CutoffPeriodic)
++    force.setCutoffDistance(spec['cutoff'] * unit.nanometer)
++    return force
++
++
++def summary(spec: Mapping[str, Any]) -> str:
++    """One line per interface: contacts, eps and summed well depth."""
++    head = (f"Go interfaces: well = {spec['well']}"
++            + (f" (width {spec['width']} nm)" if spec['well'] == 'gauss' else '')
++            + (', between chains only' if spec['between_chains_only'] else ''))
++    lines = [head]
++    for itf in spec['interfaces']:
++        tot = sum(c[3] for c in itf['contacts'])
++        lines.append(f"   {itf['name']}: {itf['receptor']} x {itf['ligand']}, "
++                     f"{len(itf['contacts'])} contacts, sum eps = {tot:.1f} kJ/mol")
++    return '\n'.join(lines)
+diff --git a/calvados/inputmodels.py b/calvados/inputmodels.py
+index 85351b2..0952453 100644
+--- a/calvados/inputmodels.py
++++ b/calvados/inputmodels.py
+@@ -176,6 +176,9 @@ class SimulationInput(BaseModel):
+     custom_restraint_type: RestraintChoices = "harmonic"
+     fcustom_restraints: InputPath = "custom_restraints.txt"
+ 
++    go_interfaces: bool = False
++    fgo_interfaces: InputPath = "go_interfaces.yaml"
++
+     ref_bead: NonNegativeInt = 0
+ 
+     @model_validator(mode="after")
+diff --git a/calvados/sim.py b/calvados/sim.py
+index 80469e5..c8dd543 100644
+--- a/calvados/sim.py
++++ b/calvados/sim.py
+@@ -12,7 +12,7 @@ from openmm import app, unit
+ from tqdm import tqdm
+ from yaml import safe_load
+ 
+-from . import build, interactions
++from . import build, go_interfaces, interactions
+ from .components import (
+     COMPONENT_REGISTRY,
+     Component,
+@@ -292,6 +292,9 @@ class Sim:
+             self.map_custom_restraints()
+             self.add_custom_restraints()
+ 
++        if self.config.go_interfaces:
++            self.add_go_interfaces()
++
+         trajectory = md.Trajectory(self.pos, self.top, 0, self.box, [90,90,90])
+ 
+         self.pdb_cg = f'{self.path}/top.pdb'
+@@ -335,6 +338,9 @@ class Sim:
+             self.system.addForce(self.cres)
+             print(f'Number of custom restraints: {self.cres.getNumBonds()}')
+ 
++        if self.config.go_interfaces:
++            self.system.addForce(self.go)
++
+         # barostat force, for equilibration and/or production
+         if self.box_eq or (self.config.box_eq and self.config.pressure_coupling):
+             assert self.config.pressure is not None
+@@ -490,6 +496,16 @@ class Sim:
+         if exclude_nonbonded: # exclude cres when restraining
+             self.add_exclusions(exclusion_map)
+ 
++    def add_go_interfaces(self) -> None:
++        """Add breakable intermolecular Go contacts read from ``fgo_interfaces``."""
++        fgo = Path(self.config.fgo_interfaces)
++        if not fgo.is_absolute():
++            fgo = self.path / fgo
++        self.go_spec = go_interfaces.read_go_interfaces(fgo)
++        self.go = go_interfaces.init_go_interfaces(
++            self.go_spec, self.components, exclusions=self.ah)
++        print(go_interfaces.summary(self.go_spec))
++
+     def add_exclusions(self, exclusion_map: list[Any]) -> None:
+         """Apply particle-pair exclusions to every relevant nonbonded force."""
+         # exclude LJ, YU for restrained pairs
+diff --git a/tests/test_go_interfaces.py b/tests/test_go_interfaces.py
+new file mode 100644
+index 0000000..8c45452
+--- /dev/null
++++ b/tests/test_go_interfaces.py
+@@ -0,0 +1,120 @@
++from types import SimpleNamespace
++
++import numpy as np
++import openmm
++import pytest
++from openmm import unit
++
++from calvados import go_interfaces as gi
++
++
++def comp(name: str, nmol: int, nbeads: int) -> SimpleNamespace:
++    return SimpleNamespace(name=name, params=SimpleNamespace(nmol=nmol), nbeads=nbeads)
++
++
++# beads: A copy 1 = 0-2, A copy 2 = 3-5, B = 6-7, D (two protomers of 3) = 8-13
++COMPONENTS = [comp('A', 2, 3), comp('B', 1, 2), comp('D', 1, 6)]
++NBEADS = 14
++SPEC = {
++    'well': '12-10',
++    'interfaces': [
++        {'name': 'A_B', 'receptor': 'A', 'ligand': 'B', 'eps': 1.0,
++         'contacts': [[1, 1, 0.6]]},
++        {'name': 'A_A', 'receptor': 'A', 'ligand': 'A', 'eps': 0.5,
++         'contacts': [[2, 3, 0.6]]},
++        {'name': 'D_D', 'receptor': 'D', 'ligand': 'D', 'eps': 0.5,
++         'nres_receptor': 3, 'nres_ligand': 3,
++         'contacts': [[2, 3, 0.6]]},
++    ],
++}
++
++
++def pair_energy(spec: dict, i: int, j: int) -> float:
++    """Energy with all beads 10 nm apart except beads i and j at 0.6 nm."""
++    system = openmm.System()
++    for _ in range(NBEADS):
++        system.addParticle(1.0)
++    system.setDefaultPeriodicBoxVectors(*(np.eye(3) * 200) * unit.nanometer)
++    system.addForce(gi.init_go_interfaces(gi.check_go_interfaces(spec), COMPONENTS))
++    pos = np.array([[10.0 * k, 0, 0] for k in range(NBEADS)])
++    pos[j] = pos[i] + [0, 0.6, 0]
++    context = openmm.Context(system, openmm.VerletIntegrator(0.001),
++                             openmm.Platform.getPlatformByName('Reference'))
++    context.setPositions(pos * unit.nanometer)
++    state = context.getState(getEnergy=True)
++    return state.getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole)
++
++
++@pytest.mark.parametrize(
++    ('i', 'j', 'e_all', 'e_between'),
++    [
++        (0, 6, -1.0, -1.0),    # A:1 - B:1, hetero contact
++        (3, 6, -1.0, -1.0),    # second copy of A binds B too
++        (1, 5, -0.5, -0.5),    # A:2 - A:3 between copies, not double counted
++        (2, 4, -0.5, -0.5),    # mirror pair A:3 - A:2
++        (1, 2, -0.5, 0.0),     # A:2 - A:3 inside one chain
++        (0, 3, 0.0, 0.0),      # A:1 - A:1 not listed
++        (1, 6, 0.0, 0.0),      # A:2 - B:1 not listed: no cross-talk
++        (9, 13, -0.5, -0.5),   # D protomer 1 - protomer 2
++        (9, 10, -0.5, 0.0),    # D inside one protomer
++    ],
++)
++def test_pair_energies(i: int, j: int, e_all: float, e_between: float) -> None:
++    for between, expected in ((False, e_all), (True, e_between)):
++        spec = {**SPEC, 'between_chains_only': between}
++        assert pair_energy(spec, i, j) == pytest.approx(expected, abs=1e-6)
++
++
++def test_per_contact_eps_overrides_interface_eps() -> None:
++    spec = {'well': '12-10', 'interfaces': [
++        {'receptor': 'A', 'ligand': 'B', 'eps': 1.0, 'contacts': [[1, 1, 0.6, 2.5]]}]}
++    assert pair_energy(spec, 0, 6) == pytest.approx(-2.5)
++
++
++def test_gauss_well_depth_at_native_distance() -> None:
++    spec = {'well': 'gauss', 'width': 0.3, 'interfaces': [
++        {'receptor': 'A', 'ligand': 'B', 'eps': 0.9, 'contacts': [[1, 1, 0.6]]}]}
++    assert pair_energy(spec, 0, 6) == pytest.approx(-0.9)
++
++
++def test_chain_ids_split_protomers() -> None:
++    ids = gi.chain_ids(COMPONENTS, {'D': 3})
++    assert ids.tolist() == [0, 0, 0, 1, 1, 1, 2, 2, 3, 3, 3, 4, 4, 4]
++
++
++@pytest.mark.parametrize(
++    ('interfaces', 'message'),
++    [
++        ([{'receptor': 'A', 'ligand': 'B', 'eps': 1, 'contacts': [[1, 1, 0.6]]},
++          {'receptor': 'B', 'ligand': 'A', 'eps': 2, 'contacts': [[1, 1, 0.6]]}],
++         'also defined'),
++        ([{'receptor': 'A', 'ligand': 'B', 'eps': 1, 'contacts': [[0, 1, 0.6]]}],
++         '1-based'),
++        ([{'receptor': 'A', 'ligand': 'B', 'eps': 1, 'contacts': [[1, 1, 2.5]]}],
++         'outside'),
++        ([{'receptor': 'A', 'ligand': 'B', 'eps': 1, 'contacts': [[1, 1]]}],
++         'must be'),
++        ([], 'no interfaces'),
++    ],
++)
++def test_rejects_bad_specs(interfaces: list, message: str) -> None:
++    with pytest.raises(ValueError, match=message):
++        gi.check_go_interfaces({'interfaces': interfaces})
++
++
++@pytest.mark.parametrize(
++    ('interface', 'message'),
++    [
++        ({'receptor': 'X', 'ligand': 'B', 'eps': 1, 'contacts': [[1, 1, 0.6]]},
++         'not in the system'),
++        ({'receptor': 'A', 'ligand': 'B', 'eps': 1, 'contacts': [[4, 1, 0.6]]},
++         'no residue'),
++        ({'receptor': 'D', 'ligand': 'B', 'eps': 1, 'nres_receptor': 4,
++          'contacts': [[1, 1, 0.6]]},
++         'not a multiple'),
++    ],
++)
++def test_rejects_specs_that_do_not_match_the_system(interface: dict, message: str) -> None:
++    spec = gi.check_go_interfaces({'interfaces': [interface]})
++    with pytest.raises(ValueError, match=message):
++        gi.init_go_interfaces(spec, COMPONENTS)

@@ -1,0 +1,12 @@
+[[source]]
+url = "https://pypi.org/simple"
+verify_ssl = true
+name = "pypi"
+
+[packages]
+# patched CALVADOS checkout made by setup.sh (pulls openmm[cuda12], mdtraj, MDAnalysis, ...)
+calvados = {path = "./CALVADOS", editable = true}
+pyarrow = "*"
+pytest = "*"
+
+# Python version: chosen by setup.sh (PYTHON=3.11 ./setup.sh); CALVADOS needs 3.11-3.13
