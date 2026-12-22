@@ -29,14 +29,23 @@ INPUT = os.path.join(HERE, 'input')
 NRES = {'PEI1C': 259, 'PEI2C': 270}
 
 
-def write_go_interfaces(path, eps):
+def write_go_interfaces(path, eps, present):
+    """Copy the interfaces whose components are all in the system, with depth eps.
+
+    Returns the number of interfaces written (0 = no inter-chain Go possible).
+    """
     spec = yaml.safe_load(open(os.path.join(INPUT, 'go_interfaces.yaml')))
+    spec['interfaces'] = [itf for itf in spec['interfaces']
+                          if itf['receptor'] in present and itf['ligand'] in present]
     for itf in spec['interfaces']:
         itf['eps'] = eps
         itf['contacts'] = [c[:3] for c in itf['contacts']]    # drop per-contact eps
-    with open(os.path.join(path, 'go_interfaces.yaml'), 'w') as f:
-        f.write(f'# copy of input/go_interfaces.yaml with eps = {eps} kJ/mol (prepare.py)\n')
-        yaml.safe_dump(spec, f, sort_keys=False, default_flow_style=None, width=100)
+    if spec['interfaces']:
+        with open(os.path.join(path, 'go_interfaces.yaml'), 'w') as f:
+            f.write(f'# input/go_interfaces.yaml, interfaces of {sorted(present)}, '
+                    f'eps = {eps} kJ/mol (prepare.py)\n')
+            yaml.safe_dump(spec, f, sort_keys=False, default_flow_style=None, width=100)
+    return len(spec['interfaces'])
 
 
 def write_start(path, name, box):
@@ -87,7 +96,9 @@ def main():
     else:
         start = dict(restart='checkpoint', frestart='restart.chk')
     if go:
-        write_go_interfaces(path, a.eps)
+        present = {name for name, n in counts.items() if n}
+        if not write_go_interfaces(path, a.eps, present):
+            raise SystemExit(f'no inter-chain Go interface among {sorted(present)}; use --eps 0')
 
     config = Config(
         sysname=sysname,
